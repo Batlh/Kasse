@@ -2,7 +2,8 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    # qa/**: nur Testbau. Releases laufen ausschließlich auf main (siehe if: unten).
+    branches: [main, 'qa/**']
   pull_request:
   workflow_dispatch:
 
@@ -51,8 +52,10 @@ jobs:
 
       - name: Signierschlüssel
         env:
-          SIGNING_STORE_B64: ${{ secrets.SIGNING_STORE_B64 }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          # Echter Schlüssel nur auf main; Testzweige bekommen einen Wegwerfschlüssel,
+          # damit sich eine Test-APK nicht über die installierte App einspielen lässt.
+          SIGNING_STORE_B64: ${{ github.ref == 'refs/heads/main' && secrets.SIGNING_STORE_B64 || '' }}
+          ANDROID_KEY_PASSWORD: ${{ github.ref == 'refs/heads/main' && secrets.ANDROID_KEY_PASSWORD || '' }}
         run: |
           KS="$RUNNER_TEMP/kasse.jks"
           if [ -n "$SIGNING_STORE_B64" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
