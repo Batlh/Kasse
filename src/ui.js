@@ -2,7 +2,7 @@
 (function () {
   var C = window.KasseCore;
   var S = null;
-  var ui = { tab: 'kasse', mode: 'sale', sheet: null, dialog: null, saveError: false, toastTimer: 0, pendingUndo: null };
+  var ui = { tab: 'kasse', mode: 'sale', sheet: null, dialog: null, saveError: false, toastTimer: 0, pendingUndo: null, recovering: false, recoveryBusy: false };
   var fmt = C.fmt;
 
   var NAV = [
@@ -43,27 +43,48 @@
   var Store = (function () {
     if (window.KasseAndroid) {
       return {
-        load: function () { return Promise.resolve(window.KasseAndroid.load()); },
-        save: function (j) { return Promise.resolve(window.KasseAndroid.save(j)); }
+        load: function () { return Promise.resolve().then(function () { return window.KasseAndroid.load(); }); },
+        save: function (j) { return Promise.resolve(window.KasseAndroid.save(j)); },
+        restore: function (j) { return Promise.resolve().then(function () { return window.KasseAndroid.restore(j); }); }
       };
     }
     if (window.KASSE_DESKTOP) {
       var queue = Promise.resolve(), head = { 'X-Kasse-Token': window.KASSE_DESKTOP.token };
       return {
         load: function () {
-          return fetch('/api/state', { headers: head }).then(function (r) { return r.status === 200 ? r.text() : ''; });
+          return fetch('/api/state', { headers: head }).then(function (r) {
+            if (r.status === 204) return '';
+            if (!r.ok) throw new Error('Kassenstand nicht lesbar');
+            return r.text();
+          });
         },
         save: function (j) {
           queue = queue.then(function () {
             return fetch('/api/state', { method: 'POST', headers: head, body: j }).then(function (r) { return r.ok; });
           }).catch(function () { return false; });
           return queue;
+        },
+        restore: function (j) {
+          return fetch('/api/restore', { method: 'POST', headers: head, body: j })
+            .then(function (r) { return r.ok; });
         }
       };
     }
     return {
-      load: function () { try { return Promise.resolve(localStorage.getItem('kasse')); } catch (e) { return Promise.resolve(null); } },
-      save: function (j) { try { localStorage.setItem('kasse', j); return Promise.resolve(true); } catch (e) { return Promise.resolve(false); } }
+      load: function () { try { return Promise.resolve(localStorage.getItem('kasse')); } catch (e) { return Promise.reject(e); } },
+      save: function (j) { try { localStorage.setItem('kasse', j); return Promise.resolve(true); } catch (e) { return Promise.resolve(false); } },
+      restore: function (j) {
+        try {
+          // A readable snapshot may have appeared since the error screen.
+          var current = localStorage.getItem('kasse');
+          if (current) {
+            try { if (!C.validate(JSON.parse(current))) return Promise.resolve(false); }
+            catch (e) { /* malformed JSON may be explicitly restored */ }
+          }
+          localStorage.setItem('kasse', j);
+          return Promise.resolve(true);
+        } catch (e) { return Promise.resolve(false); }
+      }
     };
   })();
 
@@ -111,7 +132,7 @@
       $('#dialog').innerHTML = '<div class="dlg" role="alertdialog" aria-modal="true"><h2>' + esc(o.title) + '</h2>' +
         (o.body ? '<p>' + o.body + '</p>' : '') + '<div class="dlg-btns">' + btns + '</div></div>';
       $('#dialog').className = 'show';
-      var last = $('#dialog .dlg-btns button:last-child'); if (last) last.focus();
+      var focus = $('#dialog .dlg-btns button:' + (o.focusCancel ? 'first-child' : 'last-child')); if (focus) focus.focus();
     });
   }
   function closeDialog(v) {
@@ -996,7 +1017,7 @@
     },
     exportJson: function () { downloadFile(fileBase() + '.json', 'application/json', JSON.stringify(S)); },
     exportCsv: function () { downloadFile(fileBase() + '.csv', 'text/csv', C.toCsv(S)); },
-    importFile: function () { $('#file').value = ''; $('#file').click(); },
+    importFile: function () { if (!ui.recoveryBusy) { $('#file').value = ''; $('#file').click(); } },
     reset: function () {
       ask({ title: 'Neue Veranstaltung beginnen?', body: 'Buchungen und Startgeld werden gelöscht. Speichere vorher eine Sicherung, wenn du sie noch brauchst.',
         ok: 'Alles löschen', alt: 'Artikel behalten', danger: true }).then(function (v) {
@@ -1011,6 +1032,7 @@
   document.addEventListener('click', function (ev) {
     var e = ev.target.closest('[data-act]');
     if (!e || e.disabled) return;
+    if (ui.recovering && e.dataset.act !== 'importFile' && e.dataset.act !== 'dlg') return;
     var f = ACT[e.dataset.act];
     if (f) f(e);
   });
@@ -1023,8 +1045,13 @@
       else setTimeout(renderMain, 300);
     }
     if (t.id === 'file') {
-      var f = t.files[0]; if (!f) return;
+      var f = t.files[0]; if (!f || ui.recoveryBusy) return;
+      if (ui.recovering) {
+        restoreFromFile(f);
+        return;
+      }
       var r = new FileReader();
+      r.onerror = function () { ask({ title: 'Sicherung nicht geladen', body: 'Die Datei lässt sich nicht lesen.', ok: 'OK' }); };
       r.onload = function () {
         var o, err = null;
         try { o = JSON.parse(String(r.result).replace(/^﻿/, '')); err = C.validate(o); } catch (e) { err = 'Die Datei lässt sich nicht lesen.'; }
@@ -1075,13 +1102,118 @@
     return false;
   };
 
+  /* ---------- Explizite Wiederherstellung nach Lesefehler ---------- */
+  function setRecoveryBusy(busy) {
+    ui.recoveryBusy = busy;
+    $('#retryLoad').disabled = busy;
+    $('#recoveryImport').disabled = busy;
+  }
+  function validateRecovery(o) {
+    if (!o || (o.cart !== undefined && !Array.isArray(o.cart)) ||
+        (o.costs !== undefined && !Array.isArray(o.costs))) return 'Die Sicherung enthält ungültige Kassendaten.';
+    var err = C.validate(o);
+    if (err) return err;
+    var plain = function (v) { return v !== null && typeof v === 'object' && !Array.isArray(v); };
+    var int = Number.isSafeInteger;
+    var counts = function (v) {
+      return plain(v) && Object.keys(v).every(function (k) { return C.DENOMS.indexOf(Number(k)) >= 0 && int(v[k]) && v[k] >= 0; });
+    };
+    var ids = new Set();
+    function ownId(v) {
+      if (!int(v) || v <= 0 || v >= o.nextId || ids.has(v)) return false;
+      ids.add(v); return true;
+    }
+    if (!plain(o) || typeof o.eventName !== 'string' || !int(o.nextId) || o.nextId < 1 ||
+        !counts(o.startCash) || !o.articles.every(function (a) {
+          return plain(a) && ownId(a.id) && typeof a.name === 'string' && int(a.price) && a.price >= 0 &&
+            (a.refund == null || (int(a.refund) && a.refund >= 0)) &&
+            (a.stock == null || (int(a.stock) && a.stock >= 0)) &&
+            (a.packs == null || (Array.isArray(a.packs) && a.packs.every(function (n) { return int(n) && n > 0; })));
+        }) || !o.log.every(function (t) {
+          return plain(t) && ownId(t.id) && typeof t.type === 'string' && int(t.ts) && int(t.flow) &&
+            (t.cashIn == null || counts(t.cashIn)) && (t.cashOut == null || counts(t.cashOut)) &&
+            (t.qty == null || int(t.qty)) && (t.tip == null || int(t.tip)) && (t.diff == null || int(t.diff)) &&
+            (t.lines == null || (Array.isArray(t.lines) && t.lines.every(function (l) {
+              return plain(l) && int(l.articleId) && int(l.qty) && int(l.unit) && typeof l.name === 'string';
+            })));
+        }) || !o.cart.every(function (c) {
+          return plain(c) && !!C.articleById(o, c.articleId) && int(c.qty) && c.qty > 0 &&
+            (c.kind === 'sale' || c.kind === 'return');
+        }) || !o.costs.every(function (c) {
+          return plain(c) && ownId(c.id) && int(c.amount) && c.amount >= 0 && typeof c.cat === 'string';
+        })) return 'Die Sicherung enthält ungültige Kassendaten.';
+    try {
+      var d = C.derive(o);
+      if (![d.cashTotal, d.result, d.tips].every(int)) return 'Die Sicherung enthält ungültige Beträge.';
+      C.toCsv(o);
+    } catch (e) { return 'Die Sicherung enthält ungültige Kassendaten.'; }
+    return null;
+  }
+  function restoreFromFile(f) {
+    setRecoveryBusy(true);
+    function failed(body) {
+      $('#recoveryMessage').textContent = body;
+      setRecoveryBusy(false);
+    }
+    var r = new FileReader();
+    r.onerror = r.onabort = function () { failed('Die Datei lässt sich nicht lesen. Wähle eine andere Sicherung.'); };
+    r.onload = function () {
+      var o, err;
+      try { o = JSON.parse(String(r.result).replace(/^﻿/, '')); err = validateRecovery(o); }
+      catch (e) { err = 'Die Datei lässt sich nicht lesen.'; }
+      if (err) { failed(err + ' Es wurden keine Daten geändert.'); return; }
+      $('#recoveryMessage').textContent = '';
+      ask({ title: 'Sicherung laden?', ok: 'Sicherung wiederherstellen', cancel: 'Abbrechen', danger: true, focusCancel: true,
+        body: 'Der nicht lesbare Kassenstand wird durch „' + esc(o.eventName) + '“ (' + o.log.length +
+          ' Buchungen) ersetzt. Eine vorhandene interne Sicherung wird nicht überschrieben.' })
+        .then(function (v) {
+          if (v !== 1) { setRecoveryBusy(false); return; }
+          o.setupDone = true;
+          // No regular save/commit: only publish after the backend confirms
+          // that the snapshot can be stored without rotating the backup.
+          return Store.restore(JSON.stringify(o)).then(function (ok) {
+            if (!ok) throw new Error('Wiederherstellung fehlgeschlagen');
+            S = o;
+            ui.recovering = false;
+            ui.recoveryBusy = false;
+            ui.sheet = null;
+            render();
+            toast('Sicherung geladen.');
+          });
+        }).catch(function () {
+          if (ui.recovering) failed('Wiederherstellung nicht möglich. Prüfe den Speicherplatz oder versuche den ursprünglichen Stand erneut zu laden.');
+        });
+    };
+    try { r.readAsText(f); } catch (e) { failed('Die Datei lässt sich nicht lesen.'); }
+  }
+
   /* ---------- Start ---------- */
   Store.load().then(function (j) {
     var o = null;
-    try { if (j) { o = JSON.parse(j); if (C.validate(o)) o = null; } } catch (e) { o = null; }
+    if (j != null && j !== '') {
+      o = JSON.parse(j);
+      if (C.validate(o)) throw new Error('Kassenstand ungültig');
+    }
     S = o || C.emptyState();
     if (!S.setupDone) ui.sheet = { kind: 'setup', vals: {} };
     render();
+    document.documentElement.classList.add('ready');
+  }).catch(function () {
+    // A failed read is not a new event; keep all ordinary controls disabled.
+    S = null;
+    ui.recovering = true;
+    ui.sheet = null;
+    $('#top').textContent = 'Kassenstand nicht lesbar';
+    $('#nav').innerHTML = '';
+    $('#sheet').innerHTML = '';
+    $('#sheet').className = '';
+    $('#main').innerHTML = '<div class="page" role="alert"><h2>Speicherfehler</h2>' +
+      '<p>Der vorhandene Kassenstand konnte nicht geladen werden. Es wurden keine Daten geändert. ' +
+      'Versuche es erneut oder wähle eine zuvor exportierte JSON-Sicherung, um die Kasse wiederherzustellen.</p>' +
+      '<p id="recoveryMessage" role="status" aria-live="polite"></p><div class="actions">' +
+      '<button class="btn" id="retryLoad">Erneut versuchen</button>' +
+      '<button class="btn primary" id="recoveryImport" data-act="importFile">Sicherung laden</button></div></div>';
+    $('#retryLoad').addEventListener('click', function () { if (!ui.recoveryBusy) window.location.reload(); });
     document.documentElement.classList.add('ready');
   });
   window.addEventListener('pagehide', function () {

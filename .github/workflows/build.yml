@@ -37,6 +37,12 @@ jobs:
       - name: Oberfläche zusammenfügen
         run: python3 tools/bundle.py
 
+      - name: Wiederherstellung prüfen (Java, Host)
+        run: |
+          mkdir -p build/state-test-classes build/state-test-files
+          javac -d build/state-test-classes android/java/io/github/batlh/kasse/StateFiles.java tests/StateFilesTest.java
+          java -cp build/state-test-classes io.github.batlh.kasse.StateFilesTest build/state-test-files
+
       - name: Android-Werkzeuge
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-34" "build-tools;34.0.0" > /dev/null
@@ -79,6 +85,7 @@ jobs:
         working-directory: windows
         run: |
           cp ../build/index.html .
+          go test ./...
           GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H=windowsgui" -o ../build/Kasse.exe .
 
       - name: Dateinamen mit Version
