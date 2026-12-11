@@ -27,7 +27,7 @@ func openWindow(url string) {
 	if err != nil {
 		base = os.TempDir()
 	}
-	profile := filepath.Join(base, "Kasse", "Fenster")
+	profile := filepath.Join(base, appDir, "Fenster")
 	for _, c := range candidates {
 		if _, err := os.Stat(c); err != nil {
 			continue
@@ -49,6 +49,6 @@ func openWindow(url string) {
 func showError(msg string) {
 	u := syscall.NewLazyDLL("user32.dll").NewProc("MessageBoxW")
 	t, _ := syscall.UTF16PtrFromString(msg)
-	c, _ := syscall.UTF16PtrFromString("Kasse")
+	c, _ := syscall.UTF16PtrFromString(appDir)
 	u.Call(0, uintptr(unsafe.Pointer(t)), uintptr(unsafe.Pointer(c)), 0x10)
 }

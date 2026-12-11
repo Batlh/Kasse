@@ -2,7 +2,8 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    # qa/**: nur Testbau (QA-Paket, Wegwerfschlüssel). Releases laufen ausschließlich auf main.
+    branches: [main, 'qa/**']
   pull_request:
   workflow_dispatch:
 
@@ -51,8 +52,9 @@ jobs:
 
       - name: Signierschlüssel
         env:
-          SIGNING_STORE_B64: ${{ secrets.SIGNING_STORE_B64 }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          # Echter Schlüssel nur auf main; alle anderen Zweige bekommen einen Wegwerfschlüssel.
+          SIGNING_STORE_B64: ${{ github.ref == 'refs/heads/main' && secrets.SIGNING_STORE_B64 || '' }}
+          ANDROID_KEY_PASSWORD: ${{ github.ref == 'refs/heads/main' && secrets.ANDROID_KEY_PASSWORD || '' }}
         run: |
           KS="$RUNNER_TEMP/kasse.jks"
           if [ -n "$SIGNING_STORE_B64" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
@@ -71,14 +73,26 @@ jobs:
           echo "KASSE_KEYSTORE=$KS" >> "$GITHUB_ENV"
 
       - name: APK bauen
+        env:
+          # Außerhalb von main immer die getrennte QA-App
+          KASSE_QA: ${{ github.ref != 'refs/heads/main' && '1' || '' }}
         run: tools/build_apk.sh
 
       - name: Signatur prüfen
+        env:
+          KASSE_QA_CHECK: ${{ github.ref != 'refs/heads/main' && '1' || '' }}
         run: |
           "$KASSE_BUILD_TOOLS/apksigner" verify --print-certs build/Kasse.apk | tee signatur.txt
           # Mit Secret muss der eigene Schlüssel der Kasse drin sein (seit 1.5.0)
           if [ "$SIGNED" = true ]; then
             grep -qi "e8247d3abe509cc13fc41e00e773abb5546f6886a04ce0d1384e98758ebff0e8" signatur.txt
+          fi
+          # Testzweige: getrenntes QA-Paket, niemals der echte Schlüssel
+          if [ "$KASSE_QA_CHECK" = 1 ]; then
+            "$KASSE_BUILD_TOOLS/aapt2" dump badging build/Kasse.apk | tee badging.txt | head -3
+            grep -q "package: name='io.github.batlh.kasseqa'" badging.txt
+            grep -q "application-label:'Kasse QA'" badging.txt
+            ! grep -qi "e8247d3abe509cc13fc41e00e773abb5546f6886a04ce0d1384e98758ebff0e8" signatur.txt
           fi
 
       - name: Windows-Programm bauen
@@ -86,19 +100,21 @@ jobs:
         run: |
           cp ../build/index.html .
           go test ./...
-          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H=windowsgui" -o ../build/Kasse.exe .
+          VARIANT=$([ "$GITHUB_REF" = refs/heads/main ] || echo qa)
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H=windowsgui -X main.variant=$VARIANT" -o ../build/Kasse.exe .
 
       - name: Dateinamen mit Version
         run: |
           V=$(tr -d '[:space:]' < VERSION)
           echo "V=$V" >> "$GITHUB_ENV"
+          S=$([ "$GITHUB_REF" = refs/heads/main ] || echo -qa)
           mkdir -p out
-          cp build/Kasse.apk "out/kasse-$V.apk"
-          cp build/Kasse.exe "out/kasse-$V.exe"
+          cp build/Kasse.apk "out/kasse-$V$S.apk"
+          cp build/Kasse.exe "out/kasse-$V$S.exe"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: kasse-${{ env.V }}
+          name: kasse-${{ env.V }}${{ github.ref != 'refs/heads/main' && '-qa' || '' }}
           path: out/*
           if-no-files-found: error
           retention-days: 3

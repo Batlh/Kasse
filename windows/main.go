@@ -22,7 +22,21 @@ import (
 //go:embed index.html
 var assets embed.FS
 
-const port = 47650
+var (
+	// Build-Variante, gesetzt mit -ldflags "-X main.variant=qa". Die QA-Fassung nutzt
+	// eigenen Port, eigene Datendatei und eigenes Fensterprofil, damit sie nie eine
+	// laufende echte Kasse oder deren Daten erwischt.
+	variant  string
+	port     = 47650
+	dataName = "Kasse-Daten.json"
+	appDir   = "Kasse"
+)
+
+func init() {
+	if variant == "qa" {
+		port, dataName, appDir = 47651, "Kasse-QA-Daten.json", "Kasse-QA"
+	}
+}
 
 var (
 	mu       sync.Mutex
@@ -252,16 +266,16 @@ func dataLocation() string {
 		if f, e := os.Create(probe); e == nil {
 			f.Close()
 			os.Remove(probe)
-			return filepath.Join(dir, "Kasse-Daten.json")
+			return filepath.Join(dir, dataName)
 		}
 	}
 	base, err := os.UserConfigDir()
 	if err != nil {
 		base = os.TempDir()
 	}
-	dir := filepath.Join(base, "Kasse")
+	dir := filepath.Join(base, appDir)
 	os.MkdirAll(dir, 0o755)
-	return filepath.Join(dir, "Kasse-Daten.json")
+	return filepath.Join(dir, dataName)
 }
 
 func main() {
