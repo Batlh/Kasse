@@ -32,14 +32,33 @@ var (
 	closing  bool
 )
 
-func writeState(body []byte) error {
-	mu.Lock()
-	defer mu.Unlock()
-	tmp := dataPath + ".tmp"
-	f, err := os.Create(tmp)
+// Match the shared UI's required snapshot fields. Extra fields (including all
+// transaction metadata) are retained byte-for-byte instead of reserializing.
+func stateValid(body []byte) bool {
+	var state struct {
+		Version   float64                    `json:"v"`
+		Articles  []json.RawMessage          `json:"articles"`
+		Log       []json.RawMessage          `json:"log"`
+		StartCash map[string]json.RawMessage `json:"startCash"`
+		NextID    *float64                   `json:"nextId"`
+	}
+	return json.Unmarshal(body, &state) == nil && state.Version == 1 &&
+		state.Articles != nil && state.Log != nil && state.StartCash != nil && state.NextID != nil
+}
+
+func backupPath() string {
+	return strings.TrimSuffix(dataPath, ".json") + ".bak.json"
+}
+
+// Write in the same directory, flush and close, then replace. Never remove
+// an existing good snapshot just to make a rename succeed.
+func publishState(path string, body []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".kasse-*.tmp")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
 	if _, err = f.Write(body); err == nil {
 		err = f.Sync()
 	}
@@ -49,23 +68,72 @@ func writeState(body []byte) error {
 	if err != nil {
 		return err
 	}
-	if _, serr := os.Stat(dataPath); serr == nil {
-		bak := strings.TrimSuffix(dataPath, ".json") + ".bak.json"
-		os.Remove(bak)
-		os.Rename(dataPath, bak)
-	}
-	return os.Rename(tmp, dataPath)
+	return os.Rename(tmp, path)
 }
 
-func readState() []byte {
+func writeState(body []byte) error {
 	mu.Lock()
 	defer mu.Unlock()
-	for _, p := range []string{dataPath, strings.TrimSuffix(dataPath, ".json") + ".bak.json"} {
-		if b, err := os.ReadFile(p); err == nil && len(b) > 0 {
-			return b
+	if !stateValid(body) {
+		return fmt.Errorf("ungültiger Kassenstand")
+	}
+	// Preserve a good main before replacing it. A damaged main is NOT allowed
+	// to overwrite our last known good backup.
+	if old, err := os.ReadFile(dataPath); err == nil {
+		if stateValid(old) {
+			// A byte-identical retry must not rotate away an earlier valid
+			// snapshot. Without a valid backup, proceed normally to create one.
+			if bytes.Equal(old, body) {
+				if bak, err := os.ReadFile(backupPath()); err == nil && stateValid(bak) {
+					return nil
+				}
+			}
+			if err := publishState(backupPath(), old); err != nil {
+				return err
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return publishState(dataPath, body)
+}
+
+// Explicit recovery is only allowed when neither snapshot has become readable.
+// It leaves the internal backup untouched, even if the primary write fails.
+func restoreState(body []byte) error {
+	mu.Lock()
+	defer mu.Unlock()
+	if !stateValid(body) {
+		return fmt.Errorf("ungültiger Kassenstand")
+	}
+	for _, path := range []string{dataPath, backupPath()} {
+		old, err := os.ReadFile(path)
+		if err == nil {
+			if stateValid(old) {
+				return fmt.Errorf("Kassenstand wieder lesbar; bitte erneut laden")
+			}
+		} else if !os.IsNotExist(err) {
+			return err
 		}
 	}
-	return nil
+	return publishState(dataPath, body)
+}
+
+func readState() ([]byte, error) {
+	mu.Lock()
+	defer mu.Unlock()
+	var problem error
+	for _, p := range []string{dataPath, backupPath()} {
+		b, err := os.ReadFile(p)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err == nil && stateValid(b) {
+			return b, nil
+		}
+		problem = fmt.Errorf("Kassenstand konnte nicht gelesen werden")
+	}
+	return nil, problem
 }
 
 func hostOK(r *http.Request) bool {
@@ -94,7 +162,11 @@ func handler() http.Handler {
 	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
-			b := readState()
+			b, err := readState()
+			if err != nil {
+				http.Error(w, "Kassenstand konnte nicht gelesen werden", http.StatusInternalServerError)
+				return
+			}
 			if b == nil {
 				w.WriteHeader(http.StatusNoContent)
 				return
@@ -102,8 +174,8 @@ func handler() http.Handler {
 			w.Header().Set("Content-Type", "application/json")
 			w.Write(b)
 		case http.MethodPost:
-			body, err := io.ReadAll(io.LimitReader(r.Body, 64<<20))
-			if err != nil || !json.Valid(body) {
+			body, err := io.ReadAll(io.LimitReader(r.Body, (64<<20)+1))
+			if err != nil || len(body) > 64<<20 || !stateValid(body) {
 				http.Error(w, "ungültig", http.StatusBadRequest)
 				return
 			}
@@ -112,6 +184,20 @@ func handler() http.Handler {
 			}
 		default:
 			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	})
+	mux.HandleFunc("/api/restore", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, (64<<20)+1))
+		if err != nil || len(body) > 64<<20 || !stateValid(body) {
+			http.Error(w, "ungültig", http.StatusBadRequest)
+			return
+		}
+		if err := restoreState(body); err != nil {
+			http.Error(w, "Wiederherstellung nicht möglich", http.StatusConflict)
 		}
 	})
 	mux.HandleFunc("/api/ping", func(w http.ResponseWriter, r *http.Request) {

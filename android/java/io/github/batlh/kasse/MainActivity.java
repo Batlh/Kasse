@@ -24,13 +24,12 @@ import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 
-import java.io.ByteArrayOutputStream;
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
-import java.io.InputStream;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import android.util.JsonReader;
+import android.util.JsonToken;
+import java.io.StringReader;
 
 /** Hülle um die Kassen-Oberfläche: Speichern, Dateien, Theme und Zurück-Taste. */
 public class MainActivity extends Activity {
@@ -42,7 +41,7 @@ public class MainActivity extends Activity {
     private WebView web;
     private ValueCallback<Uri[]> pendingPick;
     private byte[] pendingSave;
-    final Object lock = new Object();
+    private StateFiles stateFiles;
 
     private boolean isDark() {
         return (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
@@ -112,6 +111,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        stateFiles = new StateFiles(getFilesDir(), new StateFiles.Validator() {
+            @Override public boolean isValid(String json) { return validSnapshot(json); }
+        });
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         applyBars();
         applyOrientation();
@@ -213,17 +215,32 @@ public class MainActivity extends Activity {
         }
     }
 
-    File stateFile() {
-        return new File(getFilesDir(), "kasse.json");
-    }
-
-    static byte[] readAll(File f) throws Exception {
-        try (InputStream in = new FileInputStream(f)) {
-            ByteArrayOutputStream b = new ByteArrayOutputStream();
-            byte[] buf = new byte[65536];
-            int n;
-            while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
-            return b.toByteArray();
+    // The shared JavaScript validator remains the final check. Native code
+    // checks required fields before accepting or rotating a snapshot.
+    private static boolean validSnapshot(String json) {
+        if (json == null) return false;
+        try (JsonReader reader = new JsonReader(new StringReader(json))) {
+            // JsonReader is strict: Android's JSONObject is permissive and
+            // could otherwise classify invalid JSON as a good primary file.
+            reader.setLenient(false);
+            boolean version = false, articles = false, log = false, cash = false, id = false;
+            reader.beginObject();
+            while (reader.hasNext()) {
+                String key = reader.nextName();
+                JsonToken type = reader.peek();
+                if ("v".equals(key)) {
+                    version = type == JsonToken.NUMBER && reader.nextDouble() == 1.0;
+                    if (type == JsonToken.NUMBER) continue;
+                } else if ("articles".equals(key)) articles = type == JsonToken.BEGIN_ARRAY;
+                else if ("log".equals(key)) log = type == JsonToken.BEGIN_ARRAY;
+                else if ("startCash".equals(key)) cash = type == JsonToken.BEGIN_OBJECT;
+                else if ("nextId".equals(key)) id = type == JsonToken.NUMBER;
+                reader.skipValue();
+            }
+            reader.endObject();
+            return reader.peek() == JsonToken.END_DOCUMENT && version && articles && log && cash && id;
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -231,12 +248,21 @@ public class MainActivity extends Activity {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (pendingSave != null) {
+                    Toast.makeText(MainActivity.this, "Ein Speichervorgang läuft bereits.", Toast.LENGTH_SHORT).show();
+                    return;
+                }
                 pendingSave = content.getBytes(StandardCharsets.UTF_8);
                 Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
                 i.addCategory(Intent.CATEGORY_OPENABLE);
                 i.setType(mime);
                 i.putExtra(Intent.EXTRA_TITLE, name);
-                startActivityForResult(i, REQ_SAVE);
+                try {
+                    startActivityForResult(i, REQ_SAVE);
+                } catch (Exception e) {
+                    pendingSave = null;
+                    web.evaluateJavascript("window.kasseFileSaved(false)", null);
+                }
             }
         });
     }
@@ -253,36 +279,23 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public String load() {
-            synchronized (lock) {
-                File[] order = {stateFile(), new File(getFilesDir(), "kasse.bak.json")};
-                for (File f : order) {
-                    try {
-                        if (f.exists() && f.length() > 0) return new String(readAll(f), StandardCharsets.UTF_8);
-                    } catch (Exception ignored) {
-                    }
-                }
-                return "";
+            try {
+                return stateFiles.load();
+            } catch (IOException e) {
+                // Nonempty invalid state causes the UI to stop instead of
+                // silently creating and later overwriting an empty event.
+                return "null";
             }
         }
 
         @JavascriptInterface
         public boolean save(String json) {
-            synchronized (lock) {
-                File main = stateFile();
-                File tmp = new File(getFilesDir(), "kasse.tmp");
-                File bak = new File(getFilesDir(), "kasse.bak.json");
-                try (FileOutputStream o = new FileOutputStream(tmp)) {
-                    o.write(json.getBytes(StandardCharsets.UTF_8));
-                    o.getFD().sync();
-                } catch (Exception e) {
-                    return false;
-                }
-                if (main.exists()) {
-                    bak.delete();
-                    main.renameTo(bak);
-                }
-                return tmp.renameTo(main);
-            }
+            return stateFiles.save(json);
+        }
+
+        @JavascriptInterface
+        public boolean restore(String json) {
+            return stateFiles.restore(json);
         }
 
         @JavascriptInterface
